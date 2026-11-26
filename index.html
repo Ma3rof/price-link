@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="generator" content="price-tracker-forwarder">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-vHf28QNHrh6PK4M0ylOmHGuMX8/Ch4Cj+iXAPmpKAIc='; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com https://raw.githubusercontent.com https://*.trycloudflare.com; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Price Tracker</title>
+<style>
+  :root{color-scheme:light dark;--bg:#f4f6f8;--panel:#fff;--fg:#14181f;--muted:#5f6b7a;--line:#dfe3e8;--accent:#10b981}
+  @media (prefers-color-scheme:dark){:root{--bg:#0d1117;--panel:#161b22;--fg:#e6edf3;--muted:#8b949e;--line:#30363d}}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:var(--bg);color:var(--fg);
+    font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  main{width:100%;max-width:400px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:26px 24px;
+    box-shadow:0 10px 30px rgba(0,0,0,.08)}
+  .logo{width:42px;height:42px;border-radius:11px;background:var(--accent);display:grid;place-items:center;margin-bottom:14px}
+  h1{font-size:19px;margin:0 0 6px;display:flex;align-items:center;gap:10px}
+  p{margin:0;color:var(--muted);font-size:14px}
+  .spin{width:16px;height:16px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;
+    animation:r .8s linear infinite;flex:none}
+  .spin[hidden]{display:none}
+  @keyframes r{to{transform:rotate(360deg)}}
+  noscript p{margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+  <div class="logo" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 64 64"><path d="M12 46 26 30l10 8 16-20" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+  <h1><span class="spin" id="spin"></span><span id="t">Finding your dashboard…</span></h1>
+  <p id="m" role="status"></p>
+  <noscript><p>This page needs JavaScript to open your dashboard.</p></noscript>
+</main>
+<script>
+"use strict";
+// Forwards to the current Price Tracker link. link.json holds that link encrypted (AES-256-GCM); the key is the
+// part of this page's address after "#k=", which browsers never send to GitHub or any other server.
+const REPO = "Ma3rof/price-link", BRANCH = "main";
+const TUNNEL = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com\/?$/;
+const el = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function say(title, text, busy) {
+  el("t").textContent = title; el("m").textContent = text || ""; el("spin").hidden = !busy;
+}
+function bytes(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/").replace(/\s+/g, "");
+  while (s.length % 4) s += "=";
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+function ago(iso) {
+  const min = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  if (!isFinite(min)) return "earlier";
+  if (min < 2) return "just now";
+  if (min < 120) return min + " minutes ago";
+  if (min < 2880) return Math.round(min / 60) + " hours ago";
+  return Math.round(min / 1440) + " days ago";
+}
+async function getJson(url) {
+  const r = await fetch(url, { cache: "no-store", credentials: "omit" });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+// Newest copy first: the GitHub API (about 1 minute behind), then the raw file, then this site's own copy.
+async function linkFile() {
+  const b = encodeURIComponent(BRANCH), t = Date.now();
+  const sources = [
+    async () => {
+      const j = await getJson(`https://api.github.com/repos/${REPO}/contents/link.json?ref=${b}&_=${t}`);
+      return JSON.parse(new TextDecoder().decode(bytes(j.content)));
+    },
+    () => getJson(`https://raw.githubusercontent.com/${REPO}/${b}/link.json?_=${t}`),
+    () => getJson(`link.json?_=${t}`),
+  ];
+  for (const source of sources) {
+    try { return await source(); } catch (e) { /* try the next copy */ }
+  }
+  throw new Error("unavailable");
+}
+// true only when the dashboard itself answers (an old address may show a Cloudflare error page instead)
+async function reachable(url) {
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 9000);
+  try {
+    const r = await fetch(url.replace(/\/?$/, "/api/ping"), { cache: "no-store", credentials: "omit", signal: ctl.signal });
+    return r.ok && (await r.json()).app === "price-tracker";
+  } catch (e) { return false; } finally { clearTimeout(timer); }
+}
+async function main() {
+  const m = /[#&]k=([A-Za-z0-9_-]{43})(?:&|$)/.exec(location.hash);
+  if (!m) return say("This link is incomplete", "Use the full permanent link from Price Tracker → Settings → Remote access. It ends with #k= and a long code.");
+  let key;
+  try { key = await crypto.subtle.importKey("raw", bytes(m[1]), "AES-GCM", false, ["decrypt"]); }
+  catch (e) { return say("This browser can't open the link", "Please use a current version of Chrome, Edge, Firefox or Safari."); }
+  for (let attempt = 0; ; attempt++) {
+    let data;
+    try {
+      const f = await linkFile();
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes(f.iv) }, key, bytes(f.ct));
+      data = JSON.parse(new TextDecoder().decode(plain));
+    } catch (e) {
+      if (e && e.name === "OperationError")
+        return say("This link no longer works", "A new permanent link was made on the PC. Copy it from Price Tracker → Settings → Remote access.");
+      say("Waiting for your PC…", "Your PC hasn't published its link yet, or GitHub can't be reached. Trying again…", true);
+      await sleep(20000);
+      continue;
+    }
+    if (!data.url) {
+      say("Remote access is turned off", "Turn it on in Price Tracker on the PC. This page opens the dashboard by itself once it's on.", true);
+      await sleep(20000);
+      continue;
+    }
+    if (!TUNNEL.test(data.url)) return say("Unexpected address", "The saved link doesn't look like a Price Tracker link.");
+    if (await reachable(data.url)) {
+      say("Opening your dashboard…", "", true);
+      location.replace(data.url.replace(/\/?$/, "/"));
+      return;
+    }
+    say("Your PC isn't reachable right now", `The last link is from ${ago(data.at)}. If the PC was just restarted, the new link usually appears within a minute or two. Trying again…`, true);
+    await sleep(attempt < 6 ? 15000 : 60000);
+  }
+}
+// Re-run when the link is changed in the address bar of the same tab (hash-only nav doesn't reload the page).
+window.addEventListener("hashchange", () => location.reload());
+
+main();
+</script>
+</body>
+</html>
